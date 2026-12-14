@@ -20,6 +20,12 @@ internal fun interface MobilePlayerFactory {
         mediaType: PlaybackMediaType,
     ): Media3Player
 
+    fun createWithSourcePolicy(
+        context: android.content.Context,
+        mediaType: PlaybackMediaType,
+        policy: PlaybackSourcePolicy,
+    ): Media3Player = create(context, mediaType)
+
     fun reportableItem(item: MediaItem, useStartFrom: Boolean, playedAtOpen: Boolean = false): MediaItem = item
 
     fun observePositions(context: android.content.Context, player: Media3Player): Closeable = Closeable {}
@@ -52,6 +58,16 @@ internal fun interface MobilePlayerFactory {
             if (delivered) handle?.closeQuietly()
             continuation.invokeOnCancellation { handle?.closeQuietly() }
         }
+}
+
+internal fun MobilePlayerFactory.create(
+    context: android.content.Context,
+    mediaType: PlaybackMediaType,
+    policy: PlaybackSourcePolicy,
+): Media3Player = when (policy) {
+    PlaybackSourcePolicy.Automatic -> create(context, mediaType)
+    PlaybackSourcePolicy.DownloadOnly, PlaybackSourcePolicy.StreamOnly ->
+        createWithSourcePolicy(context, mediaType, policy)
 }
 
 // A failed detach must not take the caller's coroutine or composition down with it.
@@ -90,14 +106,18 @@ internal object DefaultMobilePlayerFactory : MobilePlayerFactory {
         return Closeable { MediaController.releaseFuture(future) }
     }
 
+    override fun create(context: android.content.Context, mediaType: PlaybackMediaType): Media3Player =
+        createWithSourcePolicy(context, mediaType, PlaybackSourcePolicy.Automatic)
+
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-    override fun create(
+    override fun createWithSourcePolicy(
         context: android.content.Context,
         mediaType: PlaybackMediaType,
+        policy: PlaybackSourcePolicy,
     ): Media3Player {
         val dataSource = DefaultDataSource.Factory(
             context,
-            MobileDownloadCache.get(context).playbackFactory(),
+            MobileDownloadCache.get(context).playbackFactory(policy),
         )
         return playbackExoPlayer(
             context,
