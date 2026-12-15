@@ -1,8 +1,7 @@
 import com.google.api.client.googleapis.json.GoogleJsonResponseException
-import com.google.api.client.http.javanet.NetHttpTransport
-import com.google.api.client.json.gson.GsonFactory
-import com.google.api.services.androidpublisher.AndroidPublisher
+import com.google.api.client.http.HttpExecuteInterceptor
 import com.sun.net.httpserver.HttpServer
+import java.io.File
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.Json
@@ -19,8 +18,12 @@ import org.junit.Test
 class PlayPromotionTest {
     private val candidate = Candidate("f".repeat(40), "3.0.0", PlayCodes(4000001), "a".repeat(64), "b".repeat(64), "c".repeat(64))
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-    private val api = AndroidPublisher.Builder(NetHttpTransport(), GsonFactory.getDefaultInstance(), null)
-        .setRootUrl("http://127.0.0.1:${server.address.port}/").setApplicationName("fixture").build()
+    private val uploadTimeouts = mutableListOf<Int>()
+    private val api = publisherBuilder { request ->
+        request.interceptor = HttpExecuteInterceptor {
+            if (it.url.rawPath.startsWith("/upload/")) uploadTimeouts.add(it.readTimeout)
+        }
+    }.setRootUrl("http://127.0.0.1:${server.address.port}/").build()
     private val promotion = PlayPromotion(api)
     private val calls = CopyOnWriteArrayList<String>()
     private val updates = CopyOnWriteArrayList<String>()
@@ -30,8 +33,36 @@ class PlayPromotionTest {
         {"versionCode":4000002,"sha256":"${candidate.tvHash}"}"""
     @Volatile private var invalidated = false
     @Volatile private var committed = false
+    @Volatile private var uploadCount = 0
+    @Volatile private var failUpload = 0
+    @Volatile private var loseCommit = false
+    private val owner = PlayAttempt("1-1", candidate.sha, candidate.version)
+    private var state = Distribution(4000000, "e".repeat(40))
+    private val store = DistributionStore(object : PlayLedger {
+        override fun read() = PlayLedger.Entry(state.encode(), state.encode())
+        override fun replace(previous: PlayLedger.Entry, value: String) {
+            check(previous == read())
+            state = Distribution.decode(value)
+        }
+    })
+    private val tags = mutableListOf<Candidate>()
+    private var loseTag = false
+    private val delivery = PlayDelivery(api, store) {
+        if (it !in tags) tags.add(it)
+        check(!loseTag) { "Missing tag acknowledgement" }
+    }
 
     init {
+        server.createContext("/upload/androidpublisher/v3/applications/io.put.putio/edits/edit1/bundles") { exchange ->
+            exchange.requestBody.readBytes()
+            val number = ++uploadCount
+            val hash = if (number == 1) candidate.mobileHash else candidate.tvHash
+            val failed = number == failUpload
+            val body = if (failed) """{"error":{"code":400}}""" else """{"versionCode":${4000000 + number},"sha256":"$hash"}"""
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(if (failed) 400 else 200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.encodeToByteArray()) }
+        }
         server.createContext("/androidpublisher/v3/applications/io.put.putio/edits") { exchange ->
             val path = exchange.requestURI.path.substringAfter("/edits")
             val call = "${exchange.requestMethod} $path"
@@ -39,6 +70,8 @@ class PlayPromotionTest {
             var status = 200
             val body = when (call) {
                 "POST " -> """{"id":"edit1"}"""
+                "DELETE /edit1" -> "{}"
+                "PUT /edit1/tracks/internal" -> """{"track":"internal"}"""
                 "GET /edit1/tracks/production" -> production
                 "GET /edit1/tracks/internal" -> """{"track":"internal","releases":[{"status":"completed","versionCodes":[$codes]}]}"""
                 "GET /edit1/bundles" -> """{"bundles":[$hashes]}"""
@@ -53,7 +86,10 @@ class PlayPromotionTest {
                     """{"error":{"code":409,"message":"track replaced"}}"""
                 } else {
                     committed = true
-                    """{"id":"edit1"}"""
+                    if (loseCommit) {
+                        status = 503
+                        """{"error":{"code":503,"message":"lost response"}}"""
+                    } else """{"id":"edit1"}"""
                 }
                 else -> {
                     status = 400
@@ -68,6 +104,89 @@ class PlayPromotionTest {
     }
 
     @After fun stop() = server.stop(0)
+
+    private fun distribute(pair: Candidate = candidate, validate: () -> Unit = {}) {
+        store.change { it.reserve(pair.channel, owner) }
+        val file = File.createTempFile("offline", ".aab")
+        try {
+            file.writeText("offline")
+            delivery.upload(owner, pair, file, file, "Notes", validate)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun acknowledgedDeliveryAdvancesOnlyAfterFreshTrackRead() {
+        distribute()
+        assertEquals(listOf(120_000, 120_000), uploadTimeouts)
+        assertEquals(candidate, state.candidate)
+        assertEquals(candidate.sha, state.baseline)
+        assertEquals(listOf(candidate), tags)
+        assertTrue(calls.indexOf("GET /edit1/tracks/internal") > calls.indexOf("POST /edit1:commit"))
+        assertFalse(state.nightlyAllowed)
+    }
+
+    @Test fun nightliesNeverWriteTags() {
+        distribute(candidate.copy(channel = Channel.STARFIELD))
+        assertTrue(tags.isEmpty())
+        assertTrue(state.nightlyAllowed)
+        assertEquals(candidate.sha, state.baseline)
+    }
+
+    @Test fun interruptionsAfterTagCreationOnlyRepeatTrackVerification() {
+        loseTag = true
+        val before = state.baseline
+        assertThrows(IllegalStateException::class.java) { distribute() }
+        assertEquals(Progress.COMMITTING, state.pending?.progress)
+        assertEquals(before, state.baseline)
+        assertFalse(state.nightlyAllowed)
+        assertThrows(IllegalStateException::class.java) { distribute() }
+        loseTag = false
+        delivery.confirm(candidate)
+        assertEquals(candidate, state.candidate)
+        assertEquals(2, calls.count { it == "GET /edit1/tracks/internal" })
+        assertEquals(2, uploadCount)
+        assertEquals(1, calls.count { it == "POST /edit1:commit" })
+    }
+
+    @Test fun partialUploadPausesUntilReconciled() {
+        failUpload = 2
+        val before = state.baseline
+        assertThrows(GoogleJsonResponseException::class.java) { distribute() }
+        assertEquals(Progress.MOBILE, state.pending?.progress)
+        assertEquals(before, state.baseline)
+        assertThrows(IllegalStateException::class.java) { distribute() }
+        assertEquals(2, uploadCount)
+        assertFalse(committed)
+        assertTrue(tags.isEmpty())
+    }
+
+    @Test fun changedHeadStopsBeforeSendingTheNextBundle() {
+        assertThrows(IllegalStateException::class.java) { distribute { check(uploadCount == 0) } }
+        assertEquals(1, uploadCount)
+        assertFalse(committed)
+        assertFalse(state.nightlyAllowed)
+    }
+
+    @Test fun lostCommitResponseRequiresReconciliationAndNeverReuploads() {
+        loseCommit = true
+        val before = state.baseline
+        assertThrows(GoogleJsonResponseException::class.java) { distribute() }
+        assertTrue(committed)
+        assertEquals(before, state.baseline)
+        assertThrows(IllegalStateException::class.java) { distribute() }
+        val valid = hashes
+        hashes = hashes.replace(candidate.tvHash, candidate.mobileHash)
+        assertThrows(IllegalStateException::class.java) { delivery.confirm(candidate) }
+        assertEquals(before, state.baseline)
+        assertTrue(tags.isEmpty())
+        hashes = valid
+        delivery.confirm(candidate)
+        assertEquals(listOf(candidate), tags)
+        assertEquals(candidate, state.candidate)
+        assertEquals(2, uploadCount)
+        assertEquals(1, calls.count { it == "POST /edit1:commit" })
+    }
 
     private fun updated() = Json.parseToJsonElement(updates.last()).jsonObject.getValue("releases").jsonArray.single().jsonObject
 
@@ -103,11 +222,14 @@ class PlayPromotionTest {
         assertEquals(candidate, Candidate.parse(receipt))
         assertThrows(IllegalArgumentException::class.java) { Candidate.parse(receipt.replace("charcoal", "starfield")) }
         assertThrows(IllegalArgumentException::class.java) { Candidate.parse(receipt.replace("4000002", "4000003")) }
-        val expected = listOf(candidate.tag, candidate.sha, candidate.version, candidate.certificate, "verified-through 4000002")
+        val expected = listOf(candidate.tag, candidate.sha, candidate.version, candidate.certificate)
+        assertThrows(IllegalStateException::class.java) {
+            candidate.verifyTag(candidate.tag, candidate.sha, candidate.version, candidate.certificate, null)
+        }
         expected.indices.forEach { i ->
             val values = expected.toMutableList().apply { set(i, "stale") }
             assertThrows(IllegalStateException::class.java) {
-                candidate.verifyTag(values[0], values[1], values[2], values[3], values[4])
+                candidate.verifyTag(values[0], values[1], values[2], values[3], candidate)
             }
         }
     }
