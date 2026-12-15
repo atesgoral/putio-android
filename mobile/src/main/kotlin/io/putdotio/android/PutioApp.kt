@@ -21,6 +21,9 @@ import io.putdotio.android.account.mobileAccountSettingsViewModelFactory
 import io.putdotio.android.account.mobileAndroidAppConfigViewModelFactory
 import io.putdotio.android.auth.AuthTabOAuthBrowser
 import io.putdotio.android.auth.MobileAuthState
+import io.putdotio.android.auth.SessionValidationSource
+import io.putdotio.android.design.Moonrise
+import io.putdotio.android.design.MoonriseIdentity
 import io.putdotio.android.auth.MobileOAuthRuntime
 import io.putdotio.android.auth.MobileSignedOutReason
 import io.putdotio.android.auth.OAuthBrowserLaunchResult
@@ -67,6 +70,16 @@ internal fun PutioApp(
                 deepLinkRequests = deepLinkRequests,
             )
         }
+    }
+}
+
+@Composable
+private fun MobileSessionProgress(source: SessionValidationSource?) {
+    val label = if (source == null) R.string.mobile_auth_restoring else R.string.mobile_auth_validating
+    if (source == null || source == SessionValidationSource.RESTORE) {
+        Moonrise(MoonriseIdentity.valueOf(BuildConfig.ARTWORK), stringResource(label), television = false)
+    } else {
+        MobileLoadingState(stringResource(label))
     }
 }
 
@@ -126,10 +139,8 @@ private fun MobileAuthRoot(
     when (val state = authState) {
         MobileAuthState.Initializing,
         MobileAuthState.RestoringSession,
-        -> MobileLoadingState(stringResource(R.string.mobile_auth_restoring))
-
-        is MobileAuthState.ValidatingSession ->
-            MobileLoadingState(stringResource(R.string.mobile_auth_validating))
+        is MobileAuthState.ValidatingSession,
+        -> MobileSessionProgress((state as? MobileAuthState.ValidatingSession)?.source)
 
         MobileAuthState.SigningOut ->
             MobileLoadingState(stringResource(R.string.mobile_auth_signing_out))
