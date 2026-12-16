@@ -38,7 +38,7 @@ Code changes run `./gradlew verify`, the debug assembles, and each matching row.
 - **Domain/core:** `./gradlew :domain:<name>:testDebugUnitTest` or `:core:<name>:testDebugUnitTest`.
 - **App ViewModels/services:** `./gradlew :mobile:testProductionDebugUnitTest` or `:tv:testProductionDebugUnitTest`.
 - **UI/navigation/playback/launch:** Mobile `:mobile:verifyCiPhoneLaunchProof` (`-Pandroid.testInstrumentationRunnerArguments.class=io.putdotio.android.LaunchSmokeTest -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader`) + [verify-putio-android](.agents/skills/verify-putio-android/SKILL.md); TV `./scripts/prove.sh tv` or opt-in `*ProofTest`.
-- **Live API:** Mobile [verify-putio-android](.agents/skills/verify-putio-android/SKILL.md) with fixture ledger; TV opt-in `TvPinsLiveProofTest` (pass `putio.tv.pins.fixture` and `putio.tv.pins.runId`).
+- **Live API:** Mobile [verify-putio-android](.agents/skills/verify-putio-android/SKILL.md) with fixture ledger; TV [`TvPinsLiveProofTest`](tv/src/androidTest/kotlin/io/putdotio/android/tv/TvPinsLiveProofTest.kt) requires an existing test session on the TV, `putio.tv.pins.fixture` and `putio.tv.pins.runId`. If signed out, report live proof as blocked. The mobile helper cannot sign in the TV.
 - **Tokens/icons:** `./gradlew syncDesignAssets` or `generateIcons`, then `./gradlew verify`.
 - **Visible change:** Reviewed `.evidence/` captures attached via `gh pr comment <n> --attach <file>`.
 - Update `README.md` feature list for new product areas and `DESIGN.md` for token or design changes.
