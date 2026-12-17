@@ -2,6 +2,11 @@ name: Google Play Nightly
 
 on:
   workflow_dispatch:
+    inputs:
+      preview_base:
+        description: Generate notes only since this commit. Skip distribution and Slack.
+        type: string
+        required: false
   schedule:
     - cron: '0 3 * * *'
 
@@ -10,6 +15,7 @@ permissions: {}
 jobs:
   eligibility:
     if: >-
+      inputs.preview_base == '' &&
       github.repository == 'putdotio/putio-android' && github.ref == 'refs/heads/main' &&
       ((vars.PLAY_NIGHTLY_FIRST_SHA == github.sha && vars.PLAY_NIGHTLY_ENABLED != 'true') ||
       (github.event_name == 'schedule' && !vars.PLAY_NIGHTLY_FIRST_SHA && vars.PLAY_NIGHTLY_ENABLED == 'true'))
@@ -44,10 +50,12 @@ jobs:
 
   notes:
     needs: eligibility
-    if: ${{ needs.eligibility.outputs.base != '' }}
+    environment: beta-notes
+    if: >-
+      github.repository == 'putdotio/putio-android' && !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.preview_base != '' || needs.eligibility.outputs.base != '')
     permissions:
       contents: read
-      pull-requests: read
       id-token: write
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -59,10 +67,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: notes
-        uses: putdotio/.github/.github/actions/beta-notes@c7b4bc5334a6065fc3d27658ddc2e0cd4fa14f99 # v3.1.0
+        uses: putdotio/.github/.github/actions/beta-notes@0fa759d32bf6344a836b534f9948ab8c662458c6 # v4.1.0
         with:
+          opencode-client-id: ${{ vars.OPENCODE_CLIENT_ID }}
+          models: ${{ vars.BETA_NOTES_MODELS }}
+          model: ${{ vars.BETA_NOTES_MODEL || 'auto' }}
           app: put.io for Android and Android TV
-          base: ${{ needs.eligibility.outputs.base }}
+          base: ${{ inputs.preview_base || needs.eligibility.outputs.base }}
           max-length: '500'
           fallback: Bug fixes and improvements.
 
@@ -108,7 +119,7 @@ jobs:
 
   failure:
     needs: [eligibility, notes, deliver]
-    if: ${{ failure() && github.repository == 'putdotio/putio-android' && github.ref == 'refs/heads/main' && (vars.PLAY_NIGHTLY_FIRST_SHA == github.sha || (vars.PLAY_NIGHTLY_FIRST_SHA == '' && vars.PLAY_NIGHTLY_ENABLED == 'true')) }}
+    if: ${{ failure() && github.repository == 'putdotio/putio-android' && github.ref == 'refs/heads/main' && !inputs.preview_base && (vars.PLAY_NIGHTLY_FIRST_SHA == github.sha || (vars.PLAY_NIGHTLY_FIRST_SHA == '' && vars.PLAY_NIGHTLY_ENABLED == 'true')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
